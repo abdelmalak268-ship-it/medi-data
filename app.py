@@ -1,6 +1,11 @@
 import streamlit as st
 import sqlite3
 import re
+import html
+import hashlib
+import hmac
+import secrets
+import time as pytime
 from datetime import date, time, datetime
 from pathlib import Path
 
@@ -83,13 +88,31 @@ def init_database():
         )
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS utilisateurs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            nom_complet TEXT NOT NULL,
+            role TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            actif INTEGER NOT NULL DEFAULT 1,
+            date_creation TEXT NOT NULL
+        )
+    """)
+
     conn.commit()
     conn.close()
 
 
-def log_action(action, table_cible, enregistrement_id, details=""):
+def log_action(action, table_cible, enregistrement_id, details="",
+               operateur=None):
     """Journal d'audit : qui a fait quoi, sur quoi et quand."""
-    operateur = (st.session_state.get("operateur") or "").strip()
+    if operateur is None:
+        current = st.session_state.get("user")
+        operateur = (
+            f"{current['nom_complet']} ({current['username']})"
+            if current else ""
+        )
 
     conn = get_connection()
     conn.execute("""
@@ -99,7 +122,7 @@ def log_action(action, table_cible, enregistrement_id, details=""):
         VALUES (?, ?, ?, ?, ?, ?)
     """, (
         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        operateur or "Non renseigné",
+        operateur or "Non connecté",
         action,
         table_cible,
         enregistrement_id,
@@ -140,14 +163,30 @@ def valid_name(value):
 
 
 def valid_phone(value):
-    """Téléphone facultatif ; s'il est saisi : chiffres, espaces, + - . ( )
-    et entre 8 et 15 chiffres."""
+    """Téléphone facultatif ; s'il est saisi, numéro algérien :
+    - mobile : 10 chiffres commençant par 05, 06 ou 07
+    - fixe : 9 chiffres commençant par 02, 03 ou 04
+    - international : +213 ou 00213 suivi du numéro sans le 0 initial
+    Séparateurs autorisés : espaces, points, tirets, parenthèses."""
     if not value:
         return True
+
+    value = value.strip()
+
     if not re.fullmatch(r"\+?[\d\s.\-()]+", value):
         return False
+
     digits = re.sub(r"\D", "", value)
-    return 8 <= len(digits) <= 15
+
+    if value.startswith("+") and digits.startswith("213"):
+        digits = "0" + digits[3:]
+    elif digits.startswith("00213"):
+        digits = "0" + digits[5:]
+
+    return bool(
+        re.fullmatch(r"0[567]\d{8}", digits)
+        or re.fullmatch(r"0[234]\d{7}", digits)
+    )
 
 
 def validate_patient(nom, prenom, date_naissance, telephone):
@@ -178,8 +217,9 @@ def validate_patient(nom, prenom, date_naissance, telephone):
 
     if not valid_phone(telephone):
         errors.append(
-            "Numéro de téléphone invalide : 8 à 15 chiffres, "
-            "avec éventuellement +, espaces, points ou tirets."
+            "Numéro de téléphone invalide : un numéro algérien "
+            "comporte 10 chiffres (05, 06 ou 07), par exemple "
+            "0555 12 34 56, ou +213 555 12 34 56."
         )
 
     return errors
@@ -283,101 +323,400 @@ def age_group(age):
     return "Inconnu"
 
 
+# STYLE GLOBAL (interface professionnelle)
+GLOBAL_CSS = """
+<style>
+.stApp { background: #edf0f4; }
+
+.block-container { padding-top: 2rem; max-width: 1400px; }
+
+/* Barre latérale sombre */
+[data-testid="stSidebar"] { background: #2f3a45; }
+[data-testid="stSidebar"] * { color: #dfe6ec !important; }
+[data-testid="stSidebar"] hr { border-color: #46535f; }
+[data-testid="stSidebar"] [role="radiogroup"] label {
+    padding: 7px 10px; border-radius: 6px; width: 100%;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:hover {
+    background: #3b4854;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+    background: #176b70;
+}
+[data-testid="stSidebar"] .stButton button {
+    background: #3b4854; border: 1px solid #55646f;
+}
+[data-testid="stSidebar"] .stButton button:hover {
+    background: #c0392b; border-color: #c0392b;
+}
+
+.user-box {
+    background: #3b4854; border-radius: 8px; padding: 12px 14px;
+    margin-bottom: 12px;
+}
+.user-name { font-weight: 700; font-size: 15px; }
+.user-role { font-size: 12px; opacity: .8; margin-top: 2px; }
+
+/* Bandeau supérieur */
+.brandbar {
+    background: linear-gradient(90deg, #176b70, #1f8ac0);
+    color: #fff; padding: 12px 20px; border-radius: 8px;
+    margin-bottom: 22px; display: flex; align-items: baseline; gap: 14px;
+}
+.brandbar .brand { font-size: 22px; font-weight: 800; }
+.brandbar .brand-sub { font-size: 14px; opacity: .9; }
+
+/* Titres */
+.stApp h1, .stApp h2, .stApp h3 { color: #26364a; font-weight: 700; }
+
+/* Cartes d'indicateurs colorées */
+.kpi {
+    position: relative; overflow: hidden; color: #fff;
+    border-radius: 8px; padding: 16px 20px; min-height: 112px;
+    box-shadow: 0 3px 8px rgba(0,0,0,.18); margin-bottom: 10px;
+}
+.kpi .num { font-size: 34px; font-weight: 800; line-height: 1.1; }
+.kpi .lab { font-size: 14px; margin-top: 6px; opacity: .95; }
+.kpi .ico {
+    position: absolute; right: 14px; top: 10px;
+    font-size: 46px; opacity: .25;
+}
+.kpi-blue   { background: linear-gradient(135deg, #1aa7dd, #0e86b8); }
+.kpi-green  { background: linear-gradient(135deg, #14a65e, #0b7d45); }
+.kpi-orange { background: linear-gradient(135deg, #f3a817, #d78a05); }
+.kpi-red    { background: linear-gradient(135deg, #db5b56, #b3302b); }
+
+/* Métriques, onglets, tableaux */
+[data-testid="stMetric"] {
+    background: #fff; border-radius: 8px; padding: 12px 16px;
+    border-left: 4px solid #176b70; box-shadow: 0 1px 5px rgba(0,0,0,.1);
+}
+[data-testid="stForm"] {
+    background: #fff; border-radius: 8px; border: 1px solid #d9e0e7;
+}
+[data-testid="stExpander"] {
+    background: #fff; border-radius: 8px; border: 1px solid #d9e0e7;
+}
+[data-baseweb="tab-list"] { gap: 6px; }
+
+/* Boutons */
+button[kind="primary"], button[data-testid="stBaseButton-primary"],
+button[data-testid="stBaseButton-primaryFormSubmit"] {
+    background: #1f7fc1; border-color: #1f7fc1; color: #fff;
+}
+button[kind="primary"]:hover, button[data-testid="stBaseButton-primary"]:hover,
+button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
+    background: #17679f; border-color: #17679f;
+}
+
+.welcome-card {
+    background: #fff; border-left: 5px solid #176b70;
+    padding: 18px 22px; border-radius: 8px; margin-top: 22px;
+    color: #23485B; box-shadow: 0 1px 5px rgba(0,0,0,.08);
+}
+
+/* Page de connexion */
+.login-brand { text-align: center; margin: 30px 0 18px 0; }
+.login-brand .logo {
+    font-size: 54px; background: #176b70; width: 92px; height: 92px;
+    line-height: 92px; border-radius: 50%; margin: 0 auto 12px auto;
+}
+.login-brand h1 { margin: 0; color: #176b70; font-size: 34px; }
+.login-brand p { color: #5f7283; margin: 4px 0 0 0; }
+</style>
+"""
+
+st.markdown(GLOBAL_CSS, unsafe_allow_html=True)
+
+
+def kpi_card(value, label, color="blue", icon="📊"):
+    st.markdown(
+        f'<div class="kpi kpi-{color}"><div class="ico">{icon}</div>'
+        f'<div class="num">{value}</div>'
+        f'<div class="lab">{html.escape(str(label))}</div></div>',
+        unsafe_allow_html=True
+    )
+
+
+# AUTHENTIFICATION (chaque action est faite au nom d'un utilisateur)
+ROLES = ["Assistant médical", "Administrateur"]
+USERNAME_PATTERN = re.compile(r"^[a-z0-9._-]{3,30}$")
+MIN_PASSWORD_LENGTH = 8
+PBKDF2_ITERATIONS = 200_000
+
+
+def hash_password(password):
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"),
+        bytes.fromhex(salt), PBKDF2_ITERATIONS
+    ).hex()
+    return f"pbkdf2${PBKDF2_ITERATIONS}${salt}${digest}"
+
+
+def verify_password(password, stored):
+    try:
+        _, iterations, salt, digest = stored.split("$")
+        test = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"),
+            bytes.fromhex(salt), int(iterations)
+        ).hex()
+        return hmac.compare_digest(test, digest)
+    except (ValueError, AttributeError):
+        return False
+
+
+def count_users():
+    conn = get_connection()
+    total = conn.execute("SELECT COUNT(*) FROM utilisateurs").fetchone()[0]
+    conn.close()
+    return total
+
+
+def get_user_by_username(username):
+    conn = get_connection()
+    row = conn.execute("""
+        SELECT id, username, nom_complet, role, password_hash, actif
+        FROM utilisateurs
+        WHERE username = ?
+    """, (username,)).fetchone()
+    conn.close()
+    return row
+
+
+def validate_new_account(nom_complet, username, password, confirm):
+    errors = []
+
+    if not nom_complet:
+        errors.append("Le nom complet est obligatoire.")
+    elif not valid_name(nom_complet):
+        errors.append(
+            "Le nom complet ne doit contenir que des lettres, "
+            "espaces, apostrophes ou tirets."
+        )
+
+    if not USERNAME_PATTERN.match(username):
+        errors.append(
+            "Nom d'utilisateur : 3 à 30 caractères (lettres minuscules, "
+            "chiffres, point, tiret ou tiret bas)."
+        )
+    elif get_user_by_username(username):
+        errors.append("Ce nom d'utilisateur existe déjà.")
+
+    if len(password) < MIN_PASSWORD_LENGTH:
+        errors.append(
+            f"Le mot de passe doit contenir au moins "
+            f"{MIN_PASSWORD_LENGTH} caractères."
+        )
+    elif password.lower() == username:
+        errors.append(
+            "Le mot de passe ne doit pas être identique "
+            "au nom d'utilisateur."
+        )
+    elif password != confirm:
+        errors.append("Les deux mots de passe ne correspondent pas.")
+
+    return errors
+
+
+def create_user(nom_complet, username, password, role):
+    conn = get_connection()
+    cursor = conn.execute("""
+        INSERT INTO utilisateurs
+        (username, nom_complet, role, password_hash, actif, date_creation)
+        VALUES (?, ?, ?, ?, 1, ?)
+    """, (
+        username, nom_complet, role, hash_password(password),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ))
+    conn.commit()
+    new_id = cursor.lastrowid
+    conn.close()
+    return new_id
+
+
+def open_session(user_id, username, nom_complet, role):
+    st.session_state.user = {
+        "id": user_id,
+        "username": username,
+        "nom_complet": nom_complet,
+        "role": role
+    }
+
+
+def login_page():
+
+    _, center, _ = st.columns([1, 1.4, 1])
+
+    with center:
+
+        st.markdown(
+            '<div class="login-brand"><div class="logo">🏥</div>'
+            '<h1>MEDI-DATA</h1>'
+            '<p>Système de gestion des dossiers médicaux</p></div>',
+            unsafe_allow_html=True
+        )
+
+        if count_users() == 0:
+
+            st.info(
+                "Première utilisation : créez le compte administrateur. "
+                "Il pourra ensuite créer les comptes du personnel."
+            )
+
+            with st.form("form_setup"):
+                nom = st.text_input("Nom complet *")
+                username = st.text_input("Nom d'utilisateur *")
+                pwd = st.text_input("Mot de passe *", type="password")
+                pwd2 = st.text_input(
+                    "Confirmer le mot de passe *", type="password"
+                )
+                submitted = st.form_submit_button(
+                    "Créer le compte administrateur",
+                    type="primary",
+                    use_container_width=True
+                )
+
+            if submitted:
+                nom = clean_text(nom)
+                username = username.strip().lower()
+
+                errors = validate_new_account(nom, username, pwd, pwd2)
+
+                if errors:
+                    for error in errors:
+                        st.error(error)
+                else:
+                    new_id = create_user(nom, username, pwd, "Administrateur")
+                    open_session(new_id, username, nom, "Administrateur")
+                    log_action(
+                        "CRÉATION", "utilisateurs", new_id,
+                        f"Compte administrateur initial : {username}"
+                    )
+                    st.rerun()
+
+        else:
+
+            with st.form("form_login"):
+                username = st.text_input("Nom d'utilisateur")
+                pwd = st.text_input("Mot de passe", type="password")
+                submitted = st.form_submit_button(
+                    "Se connecter",
+                    type="primary",
+                    use_container_width=True
+                )
+
+            if submitted:
+
+                row = get_user_by_username(username.strip().lower())
+
+                if row and verify_password(pwd, row[4]):
+
+                    if row[5] != 1:
+                        st.error(
+                            "Ce compte est désactivé. "
+                            "Contactez l'administrateur."
+                        )
+                    else:
+                        open_session(row[0], row[1], row[2], row[3])
+                        log_action(
+                            "CONNEXION", "utilisateurs", row[0],
+                            "Connexion réussie"
+                        )
+                        st.rerun()
+
+                else:
+
+                    pytime.sleep(1)
+
+                    log_action(
+                        "ÉCHEC CONNEXION", "utilisateurs",
+                        row[0] if row else None,
+                        "Mot de passe incorrect" if row
+                        else "Nom d'utilisateur inconnu",
+                        operateur="Non connecté"
+                    )
+
+                    st.error("Nom d'utilisateur ou mot de passe incorrect.")
+
+            st.caption(
+                "Chaque action est enregistrée au nom de l'utilisateur "
+                "connecté (journal d'audit)."
+            )
+
+
+if st.session_state.get("user") is None:
+    login_page()
+    st.stop()
+
+user = st.session_state.user
+
+
 # MAIN INTERFACE
-st.title("🏥 MEDI-DATA")
-st.subheader("Système de gestion des dossiers médicaux")
-st.write("Bienvenue dans votre espace de gestion médicale.")
+st.markdown(
+    '<div class="brandbar"><span class="brand">🏥 MEDI-DATA</span>'
+    '<span class="brand-sub">Système de gestion des dossiers médicaux'
+    '</span></div>',
+    unsafe_allow_html=True
+)
+
+MENU_ICONS = {
+    "Accueil": "🏠",
+    "Patients": "👥",
+    "Dossiers médicaux": "📁",
+    "Consultations": "🩺",
+    "Rendez-vous": "📅",
+    "Recherche": "🔍",
+    "Santé publique": "📈",
+    "Qualité des données": "🛡️",
+    "Journal d'audit": "🧾",
+    "Utilisateurs": "🔑",
+    "Paramètres": "⚙️"
+}
+
+menu_items = [
+    "Accueil",
+    "Patients",
+    "Dossiers médicaux",
+    "Consultations",
+    "Rendez-vous",
+    "Recherche",
+    "Santé publique",
+    "Qualité des données",
+    "Journal d'audit"
+]
+
+if user["role"] == "Administrateur":
+    menu_items.append("Utilisateurs")
+
+menu_items.append("Paramètres")
+
+st.sidebar.markdown(
+    f'<div class="user-box"><div class="user-name">'
+    f'👤 {html.escape(user["nom_complet"])}</div>'
+    f'<div class="user-role">{html.escape(user["role"])}</div></div>',
+    unsafe_allow_html=True
+)
 
 st.sidebar.title("Menu principal")
 
 menu = st.sidebar.radio(
     "Navigation",
-    [
-        "Accueil",
-        "Patients",
-        "Dossiers médicaux",
-        "Consultations",
-        "Rendez-vous",
-        "Recherche",
-        "Santé publique",
-        "Qualité des données",
-        "Journal d'audit",
-        "Paramètres"
-    ]
+    menu_items,
+    format_func=lambda item: f"{MENU_ICONS.get(item, '')}  {item}"
 )
 
 st.sidebar.divider()
 
-st.sidebar.text_input(
-    "Opérateur (nom de l'assistant médical)",
-    key="operateur",
-    help="Ce nom est enregistré dans le journal d'audit "
-         "avec chaque action."
-)
+if st.sidebar.button("🚪 Se déconnecter", use_container_width=True):
+    log_action("DÉCONNEXION", "utilisateurs", user["id"], "Déconnexion")
+    for key in list(st.session_state.keys()):
+        del st.session_state[key]
+    st.rerun()
 
 
 # HOME - TABLEAU DE BORD
 if menu == "Accueil":
-
-    st.markdown("""
-        <style>
-        .dashboard-header {
-            background: linear-gradient(120deg, #123B5D, #167D91);
-            padding: 30px;
-            border-radius: 18px;
-            color: white;
-            margin-bottom: 25px;
-        }
-
-        .dashboard-header h1 {
-            color: white;
-            font-size: 32px;
-            margin-bottom: 8px;
-        }
-
-        .dashboard-header p {
-            color: #E4F4F7;
-            font-size: 16px;
-            margin-bottom: 0;
-        }
-
-        .stat-card {
-            background: white;
-            border: 1px solid #E2EAF0;
-            border-radius: 16px;
-            padding: 22px;
-            box-shadow: 0 3px 12px rgba(0,0,0,0.05);
-            min-height: 145px;
-        }
-
-        .stat-title {
-            color: #607D8B;
-            font-size: 15px;
-            font-weight: 600;
-        }
-
-        .stat-number {
-            color: #123B5D;
-            font-size: 35px;
-            font-weight: bold;
-            margin-top: 12px;
-        }
-
-        .stat-icon {
-            font-size: 25px;
-            margin-bottom: 10px;
-        }
-
-        .welcome-card {
-            background: #EAF5F7;
-            border-left: 5px solid #168A91;
-            padding: 20px;
-            border-radius: 12px;
-            margin-top: 25px;
-            color: #23485B;
-        }
-        </style>
-    """, unsafe_allow_html=True)
 
     conn = get_connection()
 
@@ -399,61 +738,32 @@ if menu == "Accueil":
 
     conn.close()
 
-    st.markdown("""
-        <div class="dashboard-header">
-            <h1>🏥 MEDI-DATA</h1>
-            <p>Système de gestion des dossiers médicaux</p>
-            <p>Bienvenue dans votre espace de gestion médicale.</p>
-        </div>
-    """, unsafe_allow_html=True)
+    st.header("📊 Tableau de bord")
 
-    st.subheader("📊 Tableau de bord")
+    st.caption(f"Bienvenue, {user['nom_complet']}.")
 
     col1, col2, col3, col4 = st.columns(4)
 
     with col1:
-        st.markdown(f"""
-            <div class="stat-card">
-                <div class="stat-icon">👥</div>
-                <div class="stat-title">Patients actifs</div>
-                <div class="stat-number">{total_patients}</div>
-            </div>
-        """, unsafe_allow_html=True)
+        kpi_card(total_patients, "Patients actifs", "blue", "👥")
 
     with col2:
-        st.markdown(f"""
-            <div class="stat-card">
-                <div class="stat-icon">🩺</div>
-                <div class="stat-title">Consultations</div>
-                <div class="stat-number">{total_consultations}</div>
-            </div>
-        """, unsafe_allow_html=True)
+        kpi_card(total_consultations, "Consultations", "green", "🩺")
 
     with col3:
-        st.markdown(f"""
-            <div class="stat-card">
-                <div class="stat-icon">📁</div>
-                <div class="stat-title">Patients archivés</div>
-                <div class="stat-number">{archived}</div>
-            </div>
-        """, unsafe_allow_html=True)
+        kpi_card(archived, "Patients archivés", "orange", "📁")
 
     with col4:
-        st.markdown(f"""
-            <div class="stat-card">
-                <div class="stat-icon">📅</div>
-                <div class="stat-title">Rendez-vous en attente</div>
-                <div class="stat-number">{total_rendez_vous}</div>
-            </div>
-        """, unsafe_allow_html=True)
+        kpi_card(total_rendez_vous, "Rendez-vous en attente", "red", "📅")
 
     st.markdown("""
         <div class="welcome-card">
-            <h3>Bienvenue dans MEDI-DATA 👋</h3>
+            <h3>Rappel : qualité de la saisie</h3>
             <p>
-                Votre espace de gestion médicale pour organiser
-                les patients, les dossiers médicaux,
-                les consultations et les rendez-vous.
+                Vérifiez l'identité du patient avec deux identifiants
+                (nom et date de naissance), relisez avant de valider,
+                et rappelez-vous que chacune de vos actions est
+                enregistrée à votre nom dans le journal d'audit.
             </p>
         </div>
     """, unsafe_allow_html=True)
@@ -2083,7 +2393,7 @@ elif menu == "Qualité des données":
 - **Relire** l'écran de vérification avant de valider
 - Corriger toute erreur trouvée sans attendre
 - Se déconnecter en quittant le poste
-- Renseigner son nom d'opérateur : chaque action est tracée dans le **journal d'audit**
+- Utiliser **son propre compte** : chaque action est tracée à son nom dans le **journal d'audit**
 - Signaler les erreurs : culture de sécurité sans blâme
             """)
 
@@ -2117,7 +2427,7 @@ elif menu == "Qualité des données":
 | Espaces en trop | Nettoyage automatique des champs |
 | Date de naissance future ou avant 1900 | Date limitée à aujourd'hui + validation |
 | Valeur par défaut oubliée (01/01/2000) | Avertissement à l'étape de vérification |
-| Téléphone invalide | Validation : 8 à 15 chiffres, caractères autorisés |
+| Téléphone invalide | Validation du format algérien (10 chiffres : 05, 06 ou 07) |
 | Doublon de patient | Détection nom + prénom + date de naissance |
 | Mauvais patient (homonymes) | Date de naissance affichée dans la liste de sélection |
 | Consultation sans motif | Motif obligatoire |
@@ -2126,7 +2436,7 @@ elif menu == "Qualité des données":
 | Diagnostic, symptômes ou traitement vides | Avertissement à confirmer |
 | Validation hâtive | Écran « Vérification avant enregistrement » |
 | Suppression accidentelle | Confirmation obligatoire, archivage des patients |
-| Modification non traçable | Journal d'audit : qui, quand, quoi |
+| Erreur sans responsable identifiable | Connexion obligatoire par compte personnel et journal d'audit (qui, quand, quoi) |
 | Statistiques faussées sans le savoir | Page « Santé publique » : taux de fiabilité et simulateur d'erreur |
         """)
 
@@ -2263,9 +2573,13 @@ elif menu == "Qualité des données":
         total_issues = sum(len(v) for v in issues.values())
 
         col1, col2, col3 = st.columns(3)
-        col1.metric("Enregistrements analysés", total_records)
-        col2.metric("Anomalies détectées", total_issues)
-        col3.metric("Types d'anomalies", len(issues))
+
+        with col1:
+            kpi_card(total_records, "Enregistrements analysés", "blue", "🗂️")
+        with col2:
+            kpi_card(total_issues, "Anomalies détectées", "red", "⚠️")
+        with col3:
+            kpi_card(len(issues), "Types d'anomalies", "orange", "📋")
 
         if not issues:
             st.success("Aucune anomalie détectée. Bon travail !")
@@ -2358,13 +2672,18 @@ elif menu == "Santé publique":
     mean_age = sum(ages_list) / len(ages_list) if ages_list else None
 
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Patients actifs", n_patients)
-    col2.metric("Consultations", n_cons)
-    col3.metric(
-        "Âge moyen",
-        f"{mean_age:.1f} ans" if mean_age is not None else "—"
-    )
-    col4.metric("Fiabilité des données", f"{reliability:.0f} %")
+
+    with col1:
+        kpi_card(n_patients, "Patients actifs", "blue", "👥")
+    with col2:
+        kpi_card(n_cons, "Consultations", "green", "🩺")
+    with col3:
+        kpi_card(
+            f"{mean_age:.1f} ans" if mean_age is not None else "—",
+            "Âge moyen", "orange", "📈"
+        )
+    with col4:
+        kpi_card(f"{reliability:.0f} %", "Fiabilité des données", "red", "🛡️")
 
     if not sp_patients:
 
@@ -2699,6 +3018,179 @@ elif menu == "Journal d'audit":
         )
 
 
+# UTILISATEURS (administrateur)
+elif menu == "Utilisateurs":
+
+    st.header("🔑 Gestion des utilisateurs")
+
+    flash = st.session_state.pop("flash_success", None)
+    if flash:
+        st.success(flash)
+
+    if user["role"] != "Administrateur":
+
+        st.error("Accès réservé à l'administrateur.")
+
+    else:
+
+        tab_list, tab_new = st.tabs([
+            "📋 Comptes existants",
+            "➕ Créer un compte"
+        ])
+
+        with tab_list:
+
+            conn = get_connection()
+            accounts = conn.execute("""
+                SELECT id, nom_complet, username, role, actif, date_creation
+                FROM utilisateurs
+                ORDER BY id
+            """).fetchall()
+            conn.close()
+
+            st.dataframe(
+                [
+                    {
+                        "N°": a[0],
+                        "Nom complet": a[1],
+                        "Utilisateur": a[2],
+                        "Rôle": a[3],
+                        "Statut": "Actif" if a[4] == 1 else "Désactivé",
+                        "Créé le": a[5]
+                    }
+                    for a in accounts
+                ],
+                use_container_width=True
+            )
+
+            st.subheader("Modifier un compte")
+
+            choices = {f"{a[1]} ({a[2]})": a for a in accounts}
+
+            selected = st.selectbox(
+                "Compte", list(choices.keys()), key="admin_user_select"
+            )
+
+            acc = choices[selected]
+            is_self = acc[0] == user["id"]
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+
+                toggle_label = (
+                    "Désactiver le compte" if acc[4] == 1
+                    else "Réactiver le compte"
+                )
+
+                if st.button(
+                    toggle_label, disabled=is_self,
+                    key=f"toggle_user_{acc[0]}"
+                ):
+                    new_state = 0 if acc[4] == 1 else 1
+
+                    conn = get_connection()
+                    conn.execute(
+                        "UPDATE utilisateurs SET actif = ? WHERE id = ?",
+                        (new_state, acc[0])
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    log_action(
+                        "DÉSACTIVATION" if new_state == 0 else "RÉACTIVATION",
+                        "utilisateurs", acc[0], f"Compte {acc[2]}"
+                    )
+
+                    st.session_state.flash_success = "Compte mis à jour."
+                    st.rerun()
+
+                if is_self:
+                    st.caption(
+                        "Vous ne pouvez pas désactiver votre propre compte."
+                    )
+
+            with col2:
+
+                with st.form(f"form_reset_{acc[0]}"):
+
+                    new_pwd = st.text_input(
+                        "Nouveau mot de passe", type="password"
+                    )
+
+                    reset = st.form_submit_button(
+                        "Réinitialiser le mot de passe"
+                    )
+
+                    if reset:
+                        if len(new_pwd) < MIN_PASSWORD_LENGTH:
+                            st.error(
+                                f"Au moins {MIN_PASSWORD_LENGTH} caractères."
+                            )
+                        elif new_pwd.lower() == acc[2]:
+                            st.error(
+                                "Le mot de passe ne doit pas être identique "
+                                "au nom d'utilisateur."
+                            )
+                        else:
+                            conn = get_connection()
+                            conn.execute("""
+                                UPDATE utilisateurs
+                                SET password_hash = ?
+                                WHERE id = ?
+                            """, (hash_password(new_pwd), acc[0]))
+                            conn.commit()
+                            conn.close()
+
+                            log_action(
+                                "RÉINITIALISATION MOT DE PASSE",
+                                "utilisateurs", acc[0], f"Compte {acc[2]}"
+                            )
+
+                            st.success("Mot de passe réinitialisé.")
+
+        with tab_new:
+
+            with st.form("form_new_user"):
+
+                nom_new = st.text_input("Nom complet *")
+                username_new = st.text_input("Nom d'utilisateur *")
+                role_new = st.selectbox("Rôle", ROLES)
+                pwd_new = st.text_input("Mot de passe *", type="password")
+                pwd_new2 = st.text_input(
+                    "Confirmer le mot de passe *", type="password"
+                )
+
+                create = st.form_submit_button(
+                    "Créer le compte", type="primary"
+                )
+
+            if create:
+
+                nom_new = clean_text(nom_new)
+                username_new = username_new.strip().lower()
+
+                errors = validate_new_account(
+                    nom_new, username_new, pwd_new, pwd_new2
+                )
+
+                if errors:
+                    for error in errors:
+                        st.error(error)
+                else:
+                    new_id = create_user(
+                        nom_new, username_new, pwd_new, role_new
+                    )
+                    log_action(
+                        "CRÉATION", "utilisateurs", new_id,
+                        f"Compte {username_new} ({role_new})"
+                    )
+                    st.session_state.flash_success = (
+                        f"Compte « {username_new} » créé avec succès."
+                    )
+                    st.rerun()
+
+
 # SETTINGS
 elif menu == "Paramètres":
 
@@ -2708,7 +3200,7 @@ elif menu == "Paramètres":
 
     st.write("Application de gestion des dossiers médicaux")
 
-    st.write("Version : 1.7")
+    st.write("Version : 1.8")
 
     st.divider()
 
@@ -2726,6 +3218,7 @@ elif menu == "Paramètres":
     st.write("✔ Qualité des données et audit")
     st.write("✔ Indicateurs de santé publique et simulateur d'erreur")
     st.write("✔ Journal d'audit (traçabilité des actions)")
+    st.write("✔ Authentification : chaque action au nom de son auteur")
 
     st.divider()
 
@@ -2744,14 +3237,14 @@ elif menu == "Paramètres":
 
     st.markdown("""
 **Limites du prototype**
-- Pas d'authentification : le nom d'opérateur est déclaratif
-- Pas de gestion des rôles et des permissions
+- Authentification basique (mot de passe haché) : pas de double authentification ni de verrouillage après plusieurs échecs
+- Deux rôles seulement (administrateur, assistant médical), sans permissions détaillées
 - Base SQLite non chiffrée, mono-poste
 - Pas de sauvegarde automatique de la base
 - Pas de codification standard (CIM-10) des diagnostics
 
 **Perspectives**
-- Connexion sécurisée par compte et gestion des rôles
+- Authentification renforcée (double authentification, verrouillage de compte) et permissions détaillées
 - Chiffrement des données et sauvegardes automatiques
 - Listes normalisées (motifs, diagnostics) pour éviter les variantes d'écriture
 - Interopérabilité avec les systèmes d'information de santé
