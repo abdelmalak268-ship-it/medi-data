@@ -1,5 +1,6 @@
 import streamlit as st
 import sqlite3
+import os
 import re
 import html
 import hashlib
@@ -16,10 +17,125 @@ st.set_page_config(
 )
 
 # DATABASE
+# Deux modes :
+#  - local (par défaut) : fichier SQLite medidata.db à côté de app.py
+#  - en ligne persistant : PostgreSQL (ex. Neon) si DATABASE_URL est défini
+#    (variable d'environnement ou « Secrets » de Streamlit Cloud)
 DB_NAME = str(Path(__file__).resolve().parent / "medidata.db")
 
 
+def _read_database_url():
+    url = os.environ.get("DATABASE_URL")
+    if url:
+        return url.strip()
+    try:
+        return str(st.secrets["DATABASE_URL"]).strip()
+    except Exception:
+        return None
+
+
+DATABASE_URL = _read_database_url()
+USE_POSTGRES = bool(DATABASE_URL)
+
+if USE_POSTGRES:
+
+    import psycopg2
+    from psycopg2 import pool as pg_pool
+
+    @st.cache_resource
+    def get_pg_pool(url):
+        return pg_pool.ThreadedConnectionPool(
+            1, 10, dsn=url, connect_timeout=20
+        )
+
+    def _translate_sql(sql, has_params):
+        """Adapte le SQL écrit pour SQLite à PostgreSQL."""
+        sql = sql.replace(
+            "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY"
+        )
+        sql = re.sub(r"\bLIKE\b", "ILIKE", sql)
+        if has_params:
+            sql = sql.replace("%", "%%").replace("?", "%s")
+        return sql
+
+    class PgCursor:
+        """Curseur PostgreSQL au comportement proche de sqlite3."""
+
+        def __init__(self, cursor):
+            self._cursor = cursor
+            self.lastrowid = None
+
+        def execute(self, sql, params=None):
+            params = tuple(params) if params else None
+            query = _translate_sql(sql, params is not None)
+
+            is_insert = query.lstrip().upper().startswith("INSERT")
+            if is_insert and "RETURNING" not in query.upper():
+                query = query.rstrip().rstrip(";") + " RETURNING id"
+
+            self._cursor.execute(query, params)
+
+            if is_insert:
+                row = self._cursor.fetchone()
+                self.lastrowid = row[0] if row else None
+
+            return self
+
+        def fetchone(self):
+            return self._cursor.fetchone()
+
+        def fetchall(self):
+            return self._cursor.fetchall()
+
+    class PgConnection:
+        """Connexion PostgreSQL au comportement proche de sqlite3."""
+
+        def __init__(self, connection_pool):
+            self._pool = connection_pool
+            self._conn = self._acquire()
+
+        def _acquire(self):
+            for _ in range(3):
+                conn = self._pool.getconn()
+                try:
+                    if conn.closed:
+                        raise psycopg2.OperationalError("connexion fermée")
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1")
+                    conn.rollback()
+                    return conn
+                except Exception:
+                    self._pool.putconn(conn, close=True)
+            return self._pool.getconn()
+
+        def cursor(self):
+            return PgCursor(self._conn.cursor())
+
+        def execute(self, sql, params=None):
+            return self.cursor().execute(sql, params)
+
+        def commit(self):
+            self._conn.commit()
+
+        def close(self):
+            if self._conn is not None:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
+                self._pool.putconn(self._conn)
+                self._conn = None
+
+        def __del__(self):
+            try:
+                self.close()
+            except Exception:
+                pass
+
+
 def get_connection():
+    if USE_POSTGRES:
+        return PgConnection(get_pg_pool(DATABASE_URL))
     return sqlite3.connect(DB_NAME)
 
 
@@ -54,14 +170,23 @@ def init_database():
         )
     """)
 
-    cursor.execute("PRAGMA table_info(patients)")
-    columns = [column[1] for column in cursor.fetchall()]
+    if USE_POSTGRES:
 
-    if "actif" not in columns:
         cursor.execute("""
             ALTER TABLE patients
-            ADD COLUMN actif INTEGER NOT NULL DEFAULT 1
+            ADD COLUMN IF NOT EXISTS actif INTEGER NOT NULL DEFAULT 1
         """)
+
+    else:
+
+        cursor.execute("PRAGMA table_info(patients)")
+        columns = [column[1] for column in cursor.fetchall()]
+
+        if "actif" not in columns:
+            cursor.execute("""
+                ALTER TABLE patients
+                ADD COLUMN actif INTEGER NOT NULL DEFAULT 1
+            """)
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS rendez_vous (
@@ -132,7 +257,18 @@ def log_action(action, table_cible, enregistrement_id, details="",
     conn.close()
 
 
-init_database()
+if USE_POSTGRES:
+
+    @st.cache_resource
+    def _init_postgres_once(url):
+        init_database()
+        return True
+
+    _init_postgres_once(DATABASE_URL)
+
+else:
+
+    init_database()
 
 
 # CONTRÔLES DE SAISIE (prévention des erreurs de saisie)
@@ -3200,7 +3336,12 @@ elif menu == "Paramètres":
 
     st.write("Application de gestion des dossiers médicaux")
 
-    st.write("Version : 1.8")
+    st.write("Version : 1.9")
+    st.write(
+        "Base de données : "
+        + ("PostgreSQL hébergée (données persistantes)"
+           if USE_POSTGRES else "SQLite locale (fichier medidata.db)")
+    )
 
     st.divider()
 
@@ -3239,7 +3380,7 @@ elif menu == "Paramètres":
 **Limites du prototype**
 - Authentification basique (mot de passe haché) : pas de double authentification ni de verrouillage après plusieurs échecs
 - Deux rôles seulement (administrateur, assistant médical), sans permissions détaillées
-- Base SQLite non chiffrée, mono-poste
+- Données non chiffrées au niveau de l'application (SQLite local ou PostgreSQL hébergé)
 - Pas de sauvegarde automatique de la base
 - Pas de codification standard (CIM-10) des diagnostics
 
